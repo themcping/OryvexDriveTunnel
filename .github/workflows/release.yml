@@ -1,0 +1,344 @@
+name: Release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to release without leading v (defaults to VERSION file)"
+        required: false
+        default: ""
+        type: string
+      publish:
+        description: "Publish release immediately (false creates a draft)"
+        required: false
+        default: true
+        type: boolean
+      include_macos:
+        description: "Also build macOS desktop clients (requires available macOS GitHub runners)"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+  attestations: write
+  id-token: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  resolve-version:
+    name: Resolve Release Version
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.ver.outputs.tag }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - id: ver
+        run: |
+          set -euo pipefail
+          raw="${{ inputs.version }}"
+          if [ -z "$raw" ] && [ -f VERSION ]; then
+            raw="$(tr -d ' \t\r\n' < VERSION)"
+          fi
+          raw="${raw:-1.0.0}"
+          raw="${raw#v}"
+          echo "tag=v${raw}" >> "$GITHUB_OUTPUT"
+          echo "Resolved release tag: v${raw}"
+
+  release:
+    name: Build CLI Release
+    needs: [resolve-version]
+    runs-on: ubuntu-24.04
+    env:
+      ORYVEXDT_RELEASE_TAG: ${{ needs.resolve-version.outputs.tag }}
+    steps:
+      - name: Configure Git default branch
+        run: git config --global init.defaultBranch main
+
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version-file: go.mod
+
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.13"
+
+      - name: Build release archives
+        run: |
+          python3 scripts/sync_version.py "$ORYVEXDT_RELEASE_TAG"
+          VERSION="$ORYVEXDT_RELEASE_TAG" scripts/package_release.sh
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cli-release
+          path: |
+            dist/oryvexdt-*.tar.gz
+            dist/oryvexdt-*.zip
+          if-no-files-found: error
+
+  android:
+    name: Build Signed Android Client
+    needs: [resolve-version]
+    runs-on: ubuntu-24.04
+    env:
+      ORYVEXDT_RELEASE_TAG: ${{ needs.resolve-version.outputs.tag }}
+    steps:
+      - name: Configure Git default branch
+        run: git config --global init.defaultBranch main
+
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version-file: go.mod
+
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: gradle
+
+      - name: Install Android NDK
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;27.0.12077973"
+
+      - name: Build Android APKs (signed release if keystore configured, else debug)
+        working-directory: clients/android
+        env:
+          ORYVEXDT_ANDROID_KEYSTORE_BASE64: ${{ secrets.ORYVEXDT_ANDROID_KEYSTORE_BASE64 }}
+          ORYVEXDT_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ORYVEXDT_ANDROID_KEYSTORE_PASSWORD }}
+          ORYVEXDT_ANDROID_KEY_ALIAS: ${{ secrets.ORYVEXDT_ANDROID_KEY_ALIAS }}
+          ORYVEXDT_ANDROID_KEY_PASSWORD: ${{ secrets.ORYVEXDT_ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          python3 ../../scripts/sync_version.py "$ORYVEXDT_RELEASE_TAG"
+          APP_VER="${ORYVEXDT_RELEASE_TAG#v}"
+          chmod +x gradlew
+          if [ -n "${ORYVEXDT_ANDROID_KEYSTORE_BASE64:-}" ]; then
+            mkdir -p "$RUNNER_TEMP/oryvexdt-android-signing"
+            printf '%s' "$ORYVEXDT_ANDROID_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/oryvexdt-android-signing/release.jks"
+            export ORYVEXDT_ANDROID_KEYSTORE_FILE="$RUNNER_TEMP/oryvexdt-android-signing/release.jks"
+            ./gradlew :app:assembleRelease -Poryvexdt.version="$APP_VER" --console=plain
+            echo "APK_VARIANT=release" >> "$GITHUB_ENV"
+          else
+            echo "No Android keystore secret configured; building debug APKs."
+            ./gradlew :app:assembleDebug -Poryvexdt.version="$APP_VER" --console=plain
+            echo "APK_VARIANT=debug" >> "$GITHUB_ENV"
+          fi
+
+      - name: Verify Android APKs
+        run: |
+          set -euo pipefail
+          build_tools="$(find "$ANDROID_HOME/build-tools" -name apksigner -type f | sort -V | tail -1 | xargs dirname)"
+          version="${ORYVEXDT_RELEASE_TAG#v}"
+          for apk in "clients/android/app/build/outputs/apk/${APK_VARIANT}"/*.apk; do
+            "$build_tools/apksigner" verify "$apk"
+            package="$("$build_tools/aapt" dump badging "$apk" | sed -n '/^package:/p')"
+            [[ "$package" == *"name='app.oryvexdt.client'"* && "$package" == *"versionName='$version'"* ]]
+            code="$(sed -E "s/.*versionCode='([0-9]+)'.*/\1/" <<<"$package")"
+            [[ "$code" =~ ^[0-9]+$ && "$code" -gt 55 ]]
+            for notices in mobile android; do
+              unzip -p "$apk" "assets/licenses/$notices.txt" | cmp - "clients/licenses/$notices.txt"
+            done
+          done
+
+      - name: Prepare Android release APK
+        run: |
+          set -euo pipefail
+          apk_dir="clients/android/app/build/outputs/apk/${APK_VARIANT}"
+          apk_count="$(find "$apk_dir" -maxdepth 1 -type f -name '*.apk' | wc -l | tr -d ' ')"
+          if [ "$apk_count" != "3" ]; then
+            echo "expected exactly 3 Android APKs, found $apk_count" >&2
+            exit 1
+          fi
+          universal="$(find "$apk_dir" -maxdepth 1 -type f \( -name "*universal*${APK_VARIANT}*.apk" -o -name "app-${APK_VARIANT}.apk" \) | sort | head -n 1)"
+          arm64="$(find "$apk_dir" -maxdepth 1 -type f -name "*arm64-v8a*${APK_VARIANT}*.apk" | sort | head -n 1)"
+          armv7="$(find "$apk_dir" -maxdepth 1 -type f -name "*armeabi-v7a*${APK_VARIANT}*.apk" | sort | head -n 1)"
+          test -n "$universal"
+          test -n "$arm64"
+          test -n "$armv7"
+
+          bash scripts/check_android_armv7_runtime.sh "$universal" "$armv7"
+
+          mkdir -p dist/android
+          cp "$universal" dist/android/oryvexdt-android-universal.apk
+          cp "$arm64" dist/android/oryvexdt-android-arm64-v8a.apk
+          cp "$arm64" dist/android/oryvexdt-android-arm64.apk
+          cp "$armv7" dist/android/oryvexdt-android-armeabi-v7a.apk
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: android-release
+          path: dist/android/*.apk
+          if-no-files-found: error
+
+  windows-desktop:
+    name: Build Windows Desktop Client (Kotlin Compose GUI)
+    needs: [resolve-version]
+    runs-on: windows-2022
+    env:
+      ORYVEXDT_RELEASE_TAG: ${{ needs.resolve-version.outputs.tag }}
+    steps:
+      - name: Configure Git default branch
+        run: git config --global init.defaultBranch main
+
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version-file: go.mod
+
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: gradle
+
+      - name: Build & package Windows Kotlin Compose Desktop GUI
+        shell: bash
+        run: |
+          set -euo pipefail
+          python scripts/sync_version.py "$ORYVEXDT_RELEASE_TAG"
+          APP_VER="${ORYVEXDT_RELEASE_TAG#v}"
+          mkdir -p dist/windows-desktop stage/OryvexDriveTunnel
+          CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=$ORYVEXDT_RELEASE_TAG" -o stage/oryvexdt-sidecar.exe ./cmd/oryvexdt
+          (cd clients/desktop && ./gradlew.bat test createDistributable -Poryvexdt.version="$APP_VER" --console=plain)
+          cp -R clients/desktop/build/compose/binaries/main/app/OryvexDriveTunnel/* stage/OryvexDriveTunnel/
+          cp stage/oryvexdt-sidecar.exe stage/OryvexDriveTunnel/oryvexdt-sidecar.exe
+          python -c "import shutil; shutil.make_archive('dist/windows-desktop/OryvexDriveTunnel_windows_x64_portable', 'zip', 'stage', 'OryvexDriveTunnel')"
+          ISCC="/c/Program Files (x86)/Inno Setup 6/ISCC.exe"
+          if [ -x "$ISCC" ]; then
+            MSYS_NO_PATHCONV=1 "$ISCC" "/DMyAppVersion=${APP_VER}" "/DMySourceDir=..\..\..\stage\OryvexDriveTunnel" "/DMyOutputDir=..\..\..\dist\windows-desktop" clients/desktop/windows/OryvexDriveTunnel.iss
+          fi
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-desktop-release
+          path: |
+            dist/windows-desktop/*.zip
+            dist/windows-desktop/*.exe
+          if-no-files-found: error
+
+  linux-desktop:
+    name: Build Linux Desktop Client (Kotlin Compose GUI)
+    needs: [resolve-version]
+    runs-on: ubuntu-24.04
+    env:
+      ORYVEXDT_RELEASE_TAG: ${{ needs.resolve-version.outputs.tag }}
+    steps:
+      - name: Configure Git default branch
+        run: git config --global init.defaultBranch main
+
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version-file: go.mod
+
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: gradle
+
+      - name: Build & package Linux Kotlin Compose Desktop GUI
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/sync_version.py "$ORYVEXDT_RELEASE_TAG"
+          APP_VER="${ORYVEXDT_RELEASE_TAG#v}"
+          mkdir -p dist/linux-desktop stage/OryvexDriveTunnel
+          CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=$ORYVEXDT_RELEASE_TAG" -o stage/oryvexdt ./cmd/oryvexdt
+          chmod +x stage/oryvexdt
+          (cd clients/desktop && chmod +x gradlew && ./gradlew test createDistributable -Poryvexdt.version="$APP_VER" --console=plain)
+          cp -R clients/desktop/build/compose/binaries/main/app/OryvexDriveTunnel/* stage/OryvexDriveTunnel/
+          cp stage/oryvexdt stage/OryvexDriveTunnel/oryvexdt
+          (cd stage && zip -r ../dist/linux-desktop/OryvexDriveTunnel_linux_x64_portable.zip OryvexDriveTunnel)
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: linux-desktop-release
+          path: dist/linux-desktop/*.zip
+          if-no-files-found: error
+
+  publish-release:
+    name: Auto-Publish to GitHub Releases
+    needs: [resolve-version, release, android, windows-desktop, linux-desktop]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      ORYVEXDT_RELEASE_TAG: ${{ needs.resolve-version.outputs.tag }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.sha }}
+
+      - name: Download built release artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist-release
+          gh run download "${GITHUB_RUN_ID}" --repo "${GITHUB_REPOSITORY}" --dir dist-release \
+            --name cli-release \
+            --name android-release \
+            --name windows-desktop-release \
+            --name linux-desktop-release
+          find dist-release -mindepth 2 -type f -print0 | while IFS= read -r -d '' file; do
+            mv "$file" "dist-release/$(basename "$file")"
+          done
+          find dist-release -mindepth 1 -type d -empty -delete
+
+      - name: Generate SHA256SUMS
+        run: |
+          (cd dist-release && find . -type f ! -name 'SHA256SUMS' -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS)
+          cat dist-release/SHA256SUMS
+
+      - name: Generate artifact provenance attestations
+        continue-on-error: true
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
+        with:
+          subject-path: |
+            dist-release/*.tar.gz
+            dist-release/*.zip
+            dist-release/*.apk
+            dist-release/*.exe
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PUBLISH_IMMEDIATELY: ${{ github.event_name != 'workflow_dispatch' || inputs.publish }}
+        run: |
+          set -euo pipefail
+          mapfile -t assets < <(find dist-release -type f | sort)
+          notes="Automated release for ${ORYVEXDT_RELEASE_TAG} (${GITHUB_REPOSITORY}, commit ${GITHUB_SHA::7}).
+
+          Includes CLI archives (Linux/Windows/macOS), Android APKs, Windows Kotlin Desktop (portable + installer), and Linux Kotlin Desktop.
+
+          Verify integrity with:
+          - \`sha256sum -c SHA256SUMS\`
+          - \`gh attestation verify <asset> -R ${GITHUB_REPOSITORY}\`"
+          if gh release view "${ORYVEXDT_RELEASE_TAG}" >/dev/null 2>&1; then
+            gh release upload "${ORYVEXDT_RELEASE_TAG}" "${assets[@]}" --clobber
+            if [ "${PUBLISH_IMMEDIATELY}" = "true" ]; then
+              gh release edit "${ORYVEXDT_RELEASE_TAG}" --title "${ORYVEXDT_RELEASE_TAG}" --notes "$notes" --draft=false --latest
+            else
+              gh release edit "${ORYVEXDT_RELEASE_TAG}" --title "${ORYVEXDT_RELEASE_TAG}" --notes "$notes"
+            fi
+          else
+            if [ "${PUBLISH_IMMEDIATELY}" = "true" ]; then
+              gh release create "${ORYVEXDT_RELEASE_TAG}" "${assets[@]}" --target "${GITHUB_SHA}" --title "${ORYVEXDT_RELEASE_TAG}" --notes "$notes" --latest
+            else
+              gh release create "${ORYVEXDT_RELEASE_TAG}" "${assets[@]}" --target "${GITHUB_SHA}" --draft --title "${ORYVEXDT_RELEASE_TAG}" --notes "$notes"
+            fi
+          fi

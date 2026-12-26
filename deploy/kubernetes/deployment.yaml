@@ -1,0 +1,59 @@
+# Kubernetes / K3s Deployment for Oryvex DriveTunnel Exit
+# Create the secret first:
+#   kubectl create secret generic oryvexdt-exit-config --from-file=exit.json=oryvexdt-kit/exit.json
+# Then apply:
+#   kubectl apply -f deploy/kubernetes/deployment.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: oryvexdt-exit
+  labels:
+    app: oryvexdt-exit
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: oryvexdt-exit
+  template:
+    metadata:
+      labels:
+        app: oryvexdt-exit
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+      containers:
+        - name: oryvexdt-exit
+          image: ghcr.io/muvixo/oryvexdrivetunnel:latest
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: ORYVEXDT_EXIT_FILE
+              value: /run/secrets/oryvexdt/exit.json
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: "50m"
+              memory: "64Mi"
+            limits:
+              cpu: "500m"
+              memory: "256Mi"
+          volumeMounts:
+            - name: exit-config
+              mountPath: /run/secrets/oryvexdt
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: exit-config
+          secret:
+            secretName: oryvexdt-exit-config
+            defaultMode: 0400
+        - name: tmp
+          emptyDir:
+            sizeLimit: 32Mi

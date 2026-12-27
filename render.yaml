@@ -1,0 +1,17 @@
+services:
+  - type: web
+    name: oryvexdt-exit
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    plan: free
+    autoDeploy: true
+    healthCheckPath: /healthz
+    envVars:
+      - key: ORYVEXDT_WEB_PANEL
+        value: "true"
+      - key: ORYVEXDT_PANEL_PASSWORD
+        sync: false
+      - key: ORYVEXDT_EXIT_B64
+        sync: false
+      - key: ORYVEXDT_EXIT_PROXY
+        value: ""

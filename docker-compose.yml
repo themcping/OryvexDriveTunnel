@@ -1,0 +1,29 @@
+services:
+  oryvexdt-exit:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: oryvexdt-exit
+    restart: unless-stopped
+    ports:
+      - "${ORYVEXDT_PANEL_PORT:-8080}:8080"
+    # Persist exit.json, client.oryvexdt, and panel password across restarts
+    volumes:
+      - ./oryvexdt-kit:/data
+    environment:
+      ORYVEXDT_CONFIG: /data/exit.json
+      ORYVEXDT_WEB_PANEL: ${ORYVEXDT_WEB_PANEL:-true}
+      ORYVEXDT_PANEL_PASSWORD: ${ORYVEXDT_PANEL_PASSWORD:-}
+      ORYVEXDT_EXIT_B64: ${ORYVEXDT_EXIT_B64:-}
+      ORYVEXDT_EXIT_JSON: ${ORYVEXDT_EXIT_JSON:-}
+      ORYVEXDT_EXIT_PROXY: ${ORYVEXDT_EXIT_PROXY:-}
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=32m
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

@@ -1,0 +1,23 @@
+# Hardened systemd unit for Oryvex DriveTunnel Exit on Linux VPS / NAT VPS / Raspberry Pi
+# Install:
+#   sudo install -m 0644 deploy/systemd/oryvexdt-exit.service /etc/systemd/system/oryvexdt-exit.service
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now oryvexdt-exit
+[Unit]
+Description=Oryvex DriveTunnel Exit Service (by Muvixo)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/oryvexdt serve-exit --config /etc/oryvexdt/exit.json
+Restart=always
+RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadOnlyPaths=/etc/oryvexdt
+
+[Install]
+WantedBy=multi-user.target

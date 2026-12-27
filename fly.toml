@@ -1,0 +1,29 @@
+# Fly.io configuration for Oryvex DriveTunnel Exit + Cloud Web Setup Panel
+# Deploy directly (panel opens at https://<app>.fly.dev) or pre-seed secrets:
+#   fly secrets set ORYVEXDT_PANEL_PASSWORD="your-strong-password"
+#   fly secrets set ORYVEXDT_EXIT_B64="$(sh deploy/scripts/encode_exit_b64.sh oryvexdt-kit/exit.json)"
+#   fly deploy
+
+app = "oryvexdt-exit"
+primary_region = "fra"
+
+[build]
+  dockerfile = "Dockerfile"
+
+[http_service]
+  internal_port = 8080
+  force_https = true
+  auto_stop_machines = "off"
+  auto_start_machines = true
+  min_machines_running = 1
+
+  [[http_service.checks]]
+    interval = "30s"
+    timeout = "5s"
+    grace_period = "10s"
+    method = "GET"
+    path = "/healthz"
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "256mb"
